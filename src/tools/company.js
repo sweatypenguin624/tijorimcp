@@ -1,0 +1,258 @@
+import { loadPage, closePage, withContext } from '../browser.js';
+import { parseOverview } from '../parsers/overview.js';
+import { get, set, TTL } from '../cache.js';
+import { createRequire } from 'module';
+
+// pdf-parse is CJS-only; createRequire lets us import it from an ESM module
+const require = createRequire(import.meta.url);
+const pdfParse = require('pdf-parse');
+
+// pdf-parse emits "Warning: TT: undefined function" lines via console.log.
+// Redirect once at load time so they never reach the MCP stdio channel.
+const _log = console.log;
+const _warn = console.warn;
+console.log  = (...a) => process.stderr.write(a.join(' ') + '\n');
+console.warn = (...a) => process.stderr.write(a.join(' ') + '\n');
+
+const BASE_URL = 'https://www.tijorifinance.com';
+
+export async function getCompanyOverview(slug) {
+  const cacheKey = `overview:${slug}`;
+  const cached = get(cacheKey);
+  if (cached) return cached;
+
+  const page = await loadPage(`/company/${slug}/`, { waitFor: '.custom_ratio' });
+  try {
+    const result = await parseOverview(page);
+    set(cacheKey, result, TTL.FINANCIALS);
+    return result;
+  } finally {
+    await closePage(page);
+  }
+}
+
+export async function compareCompanies(slugs) {
+  if (!Array.isArray(slugs) || slugs.length < 2) throw new Error('Pass at least 2 company slugs to compare');
+  if (slugs.length > 10) throw new Error('Compare at most 10 companies at a time');
+
+  // Reuses getCompanyOverview (cached, already gated by the browser nav semaphore) —
+  // no new scraping surface, just parallel fetch + a shared-columns comparison table.
+  const overviews = await Promise.all(slugs.map(async (slug) => {
+    try {
+      return { slug, ...(await getCompanyOverview(slug)) };
+    } catch (err) {
+      return { slug, error: err.message };
+    }
+  }));
+
+  // Ratio labels vary by sector (banks report NIM/CASA, others don't) — only
+  // include labels at least one compared company actually has.
+  const ratioLabels = [...new Set(overviews.flatMap(o => Object.keys(o.ratios ?? {})))];
+
+  const companies = overviews.map(o => ({
+    slug: o.slug,
+    company: o.company ?? null,
+    symbol: o.symbol ?? null,
+    mcap: o.mcap ?? null,
+    pe: o.pe ?? null,
+    ...(o.error ? { error: o.error } : {}),
+    ratios: Object.fromEntries(ratioLabels.map(label => [label, o.ratios?.[label] ?? null])),
+  }));
+
+  return { compared: companies.length, ratio_fields: ratioLabels, companies };
+}
+
+export async function getKnowledgeBase(slug) {
+  const cacheKey = `knowledge_base:${slug}`;
+  const cached = get(cacheKey);
+  if (cached) return cached;
+
+  const page = await loadPage(`/company/${slug}/`);
+  let result;
+  try {
+    const clicked = await page.locator('a[href="#knowledgebase"]').click({ timeout: 5000 }).then(() => true).catch(() => false);
+    if (!clicked) await page.evaluate(() => { window.location.hash = 'knowledgebase'; });
+
+    await page.waitForSelector('#knowledgebase a[href]', { timeout: 10000 }).catch(() => {});
+
+    result = await page.evaluate(() => {
+      const section = document.querySelector('#knowledgebase');
+      if (!section) return null;
+
+      const categories = {
+        annual_reports: [],
+        earnings_releases: [],
+        investor_presentations: [],
+        conference_calls: [],
+      };
+
+      for (const a of section.querySelectorAll('a[href]')) {
+        const href = a.getAttribute('href') ?? '';
+        if (!href || !href.includes('files.tijorifinance.com')) continue;
+
+        // Derive period label from filename (e.g. AR-25 → FY25, CC-Jan26 → Jan 2026)
+        const file = href.split('/').pop()?.replace('.pdf', '') ?? '';
+        let period = file;
+        const annualMatch = file.match(/^AR-(\d{2})$/);
+        const quarterlyMatch = file.match(/^(?:CC|ER|IP)-([A-Za-z]{3})(\d{2})$/);
+        if (annualMatch) period = `FY${annualMatch[1]}`;
+        else if (quarterlyMatch) period = `${quarterlyMatch[1]} 20${quarterlyMatch[2]}`;
+
+        const entry = { period, url: href };
+
+        if (href.includes('Annual%20Report')) {
+          categories.annual_reports.push(entry);
+        } else if (href.includes('Earnings%20Release')) {
+          categories.earnings_releases.push(entry);
+        } else if (href.includes('Investor%20Presentation')) {
+          categories.investor_presentations.push(entry);
+        } else if (href.includes('Conference%20Call')) {
+          categories.conference_calls.push(entry);
+        }
+      }
+
+      return categories;
+    });
+  } finally {
+    await closePage(page);
+  }
+
+  if (!result) throw new Error('Knowledge Base section did not load');
+  const final = { slug, ...result };
+  set(cacheKey, final, TTL.FINANCIALS);
+  return final;
+}
+
+export async function fetchDocument(url) {
+  if (new URL(url).hostname !== 'files.tijorifinance.com') {
+    throw new Error('Only files.tijorifinance.com URLs are supported');
+  }
+
+  const cacheKey = `doc:${url}`;
+  const cached = get(cacheKey);
+  if (cached) return cached;
+
+  // Use context.request instead of withPage — no need to open a full browser tab
+  // just to make an authenticated HTTP request. The context already carries cookies.
+  const buffer = await withContext(async (ctx) => {
+    const response = await ctx.request.get(url, {
+      headers: { 'Referer': 'https://www.tijorifinance.com/' },
+    });
+    if (!response.ok()) {
+      const status = response.status();
+      if (status === 403) throw new Error('Access denied — session may have expired. Run: npm run reauth');
+      if (status === 404) throw new Error('Document not found at this URL');
+      throw new Error(`HTTP ${status} from CDN`);
+    }
+    return response.body();
+  });
+
+  const data = await pdfParse(buffer);
+  const result = {
+    url,
+    pages: data.numpages,
+    text: data.text.trim(),
+  };
+
+  set(cacheKey, result, TTL.FINANCIALS);
+  return result;
+}
+
+export async function getRevenueMix(slug) {
+  const cacheKey = `revenue_mix:${slug}`;
+  const cached = get(cacheKey);
+  if (cached) return cached;
+
+  const page = await loadPage(`/company/${slug}/`);
+  let result;
+  try {
+    const clicked = await page.locator('a[href="#revenuemix"]').click({ timeout: 5000 }).then(() => true).catch(() => false);
+    if (!clicked) await page.evaluate(() => { window.location.hash = 'revenuemix'; });
+
+    await page.waitForSelector('.rmix_pie_chart[chart-id]', { timeout: 10000 }).catch(() => {});
+
+    const charts = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('.rmix_graph_block')).map(block => {
+        const pieEl = block.querySelector('.rmix_pie_chart[chart-id]');
+        if (!pieEl) return null;
+        let latest = [];
+        try { latest = JSON.parse(pieEl.getAttribute('chart-data') ?? '[]'); } catch {}
+        return {
+          chartId: pieEl.getAttribute('chart-id'),
+          title: block.querySelector('h4')?.textContent?.trim() ?? null,
+          latest_breakdown: latest.map(([name, pct]) => ({ name, pct })),
+        };
+      }).filter(Boolean)
+    );
+
+    if (charts.length === 0) throw new Error('Revenue Mix section did not load');
+
+    const chartsWithHistory = await Promise.all(charts.map(async (chart) => {
+      try {
+        const res = await page.request.get(`${BASE_URL}/api/rmix/historic/graph/${chart.chartId}`);
+        if (!res.ok()) return { title: chart.title, chart_id: parseInt(chart.chartId, 10), latest_breakdown: chart.latest_breakdown, error: `HTTP ${res.status()}` };
+        const data = await res.json();
+        const segments = (data.context ?? []).map(seg => {
+          let history = [];
+          try {
+            history = JSON.parse(seg.graphdata).map(([ts, val]) => ({
+              date: new Date(ts).toISOString().slice(0, 7),
+              value: val,
+            }));
+          } catch {}
+          return { name: seg.fieldname, history };
+        });
+        return { title: chart.title, chart_id: parseInt(chart.chartId, 10), latest_breakdown: chart.latest_breakdown, segments };
+      } catch (e) {
+        return { title: chart.title, chart_id: parseInt(chart.chartId, 10), latest_breakdown: chart.latest_breakdown, error: e.message };
+      }
+    }));
+
+    result = { slug, charts: chartsWithHistory };
+  } finally {
+    await closePage(page);
+  }
+
+  set(cacheKey, result, TTL.FINANCIALS);
+  return result;
+}
+
+export async function getMarketShare(slug) {
+  const cacheKey = `market_share:${slug}`;
+  const cached = get(cacheKey);
+  if (cached) return cached;
+
+  const page = await loadPage(`/company/${slug}/`);
+  let result;
+  try {
+    const clicked = await page.locator('a[href="#marketshare"]').click({ timeout: 5000 }).then(() => true).catch(() => false);
+    if (!clicked) await page.evaluate(() => { window.location.hash = 'marketshare'; });
+
+    await page.waitForSelector('.market_share_card[data-title]', { timeout: 10000 }).catch(() => {});
+
+    const metrics = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('.market_share_card[data-title]')).map(card => {
+        const text = card.textContent ?? '';
+        const valueMatch = text.match(/([\d.]+)\s*%/);
+        const dateMatch = text.match(/\(as of ([^)]+)\)/);
+        return {
+          metric: card.getAttribute('data-title'),
+          value: valueMatch ? parseFloat(valueMatch[1]) : null,
+          as_of: dateMatch ? dateMatch[1].trim() : null,
+        };
+      })
+    );
+
+    // Empty is a valid answer: most companies (non-lenders like MTAR) simply have no
+    // market-share metrics. Return an empty list with a note rather than throwing — an
+    // error would make the calling agent treat "no data" as a failure and retry in a loop.
+    result = metrics.length === 0
+      ? { slug, metrics: [], note: 'No market share data available for this company.' }
+      : { slug, metrics };
+  } finally {
+    await closePage(page);
+  }
+
+  set(cacheKey, result, TTL.FINANCIALS);
+  return result;
+}
